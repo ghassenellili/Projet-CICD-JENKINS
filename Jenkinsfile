@@ -373,7 +373,7 @@ pipeline {
                 }
             }
             input {
-                message "Deploy ${IMAGE_TAG} to production?"
+                message 'Deploy error-budget-calculator to production?'
                 ok 'Deploy'
             }
             steps {
