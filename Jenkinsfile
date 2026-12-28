@@ -1,5 +1,6 @@
 pipeline {
-    agent any
+    // Feature 13: Build on agents (controller has 0 executors; each stage declares its own agent label)
+    agent none
 
     // Bonus: Timeouts and retries (pipeline timeout)
     options {
@@ -35,6 +36,7 @@ pipeline {
     stages {
         // Feature 2: Build (create build folders and install dependencies)
         stage('Build') {
+            agent { label 'python' }
             steps {
                 script {
                     if (isUnix()) {
@@ -60,6 +62,13 @@ pipeline {
                         '''
                     }
                 }
+                // Feature 13: Stash build artifact so it can be transferred to another agent via unstash
+                stash name: 'app-bundle', includes: 'build/dist/**'
+            }
+            post {
+                always {
+                    cleanWs()
+                }
             }
         }
 
@@ -67,78 +76,126 @@ pipeline {
         stage('Tests') {
             parallel {
                 stage('Unit tests') {
+                    agent { label 'python' }
                     steps {
                         script {
                             if (isUnix()) {
                                 sh '''
+                                    python3 -m venv .venv
                                     . .venv/bin/activate
+                                    pip install -q -r requirements.txt
+                                    mkdir -p build/test-results
                                     python -m pytest tests/test_unit.py --junitxml=build/test-results/unit-report.xml || true
                                 '''
                             } else {
                                 bat '''
+                                    python -m venv .venv
                                     call .venv\\Scripts\\activate.bat
+                                    pip install -q -r requirements.txt
+                                    if not exist build\\test-results mkdir build\\test-results
                                     python -m pytest tests/test_unit.py --junitxml=build/test-results/unit-report.xml || exit /b 0
                                 '''
                             }
                         }
                     }
+                    post {
+                        always {
+                            // Feature 4: Test reports (junit publishes XML reports; failing test marks build UNSTABLE/yellow)
+                            junit 'build/test-results/unit-report.xml'
+                            stash name: 'unit-report', includes: 'build/test-results/unit-report.xml'
+                            cleanWs()
+                        }
+                    }
                 }
                 stage('HTTP tests') {
+                    agent { label 'python' }
                     steps {
                         script {
                             if (isUnix()) {
                                 sh '''
+                                    python3 -m venv .venv
                                     . .venv/bin/activate
+                                    pip install -q -r requirements.txt
+                                    mkdir -p build/test-results
                                     python -m pytest tests/test_http.py --junitxml=build/test-results/http-report.xml || true
                                 '''
                             } else {
                                 bat '''
+                                    python -m venv .venv
                                     call .venv\\Scripts\\activate.bat
+                                    pip install -q -r requirements.txt
+                                    if not exist build\\test-results mkdir build\\test-results
                                     python -m pytest tests/test_http.py --junitxml=build/test-results/http-report.xml || exit /b 0
                                 '''
                             }
                         }
                     }
-                }
-            }
-            post {
-                always {
-                    // Feature 4: Test reports (junit publishes XML reports; failing test marks build UNSTABLE/yellow)
-                    junit 'build/test-results/*.xml'
+                    post {
+                        always {
+                            // Feature 4: Test reports (junit publishes XML reports; failing test marks build UNSTABLE/yellow)
+                            junit 'build/test-results/http-report.xml'
+                            stash name: 'http-report', includes: 'build/test-results/http-report.xml'
+                            cleanWs()
+                        }
+                    }
                 }
             }
         }
 
         // Feature 6: Artifacts (archive build output and test reports with fingerprint)
         stage('Package') {
+            agent { label 'python' }
             steps {
+                unstash 'app-bundle'
+                unstash 'unit-report'
+                unstash 'http-report'
                 archiveArtifacts artifacts: 'build/dist/*.tar.gz, build/dist/version.txt, build/test-results/*.xml',
                                  fingerprint: true
+            }
+            post {
+                always {
+                    cleanWs()
+                }
             }
         }
 
         // Feature 7: Docker image (built ONLY if the build is green; tag = 1.0.${BUILD_NUMBER}, never latest)
         stage('Docker image') {
+            agent { label 'docker' }
             when {
+                beforeAgent true
                 expression { currentBuild.currentResult == 'SUCCESS' }
             }
             steps {
+                // Feature 13: Unstash artifact produced on the python agent onto the docker agent
+                unstash 'app-bundle'
                 script {
                     if (isUnix()) {
-                        sh "DOCKER_BUILDKIT=0 docker build --pull=false -t ${IMAGE_TAG} ."
+                        sh '''
+                            cat build/dist/version.txt
+                            DOCKER_BUILDKIT=0 docker build --pull=false -t "${IMAGE_TAG}" .
+                        '''
                     } else {
                         bat """
+                            type build\\dist\\version.txt
                             set DOCKER_BUILDKIT=0
                             docker build --pull=false -t ${IMAGE_TAG} .
                         """
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         // Bonus 1: Security scan with Trivy before push (CRITICAL flaw stops the pipeline, uses cache volume)
         stage('Security scan (Trivy)') {
+            agent { label 'docker' }
             when {
+                beforeAgent true
                 expression { currentBuild.currentResult == 'SUCCESS' }
             }
             steps {
@@ -160,12 +217,19 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         // Feature 8 + Bonus 2: Push to Docker Hub (withCredentials + Read & Write token + retry(3))
         // Compatible with both collaborators on ghassenellili123/error-budget-calculator (ghassenellili123 & aminezalila)
         stage('Push') {
+            agent { label 'docker' }
             when {
+                beforeAgent true
                 expression { currentBuild.currentResult == 'SUCCESS' }
             }
             steps {
@@ -211,17 +275,24 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         // Feature 9: Deploy to staging (runs the image built above, never rebuilds; smoke test fails the stage on a wrong answer)
         stage('Deploy to staging') {
+            agent { label 'docker' }
             when {
+                beforeAgent true
                 expression { currentBuild.currentResult == 'SUCCESS' }
             }
             steps {
                 script {
                     if (isUnix()) {
-                        // Jenkins runs in a container: the host is reached through host.docker.internal
+                        // Agent runs in a container: the host is reached through host.docker.internal
                         sh '''
                             set -e
                             STAGING_URL="http://host.docker.internal:8081"
@@ -251,7 +322,6 @@ pipeline {
                             echo "Staging OK: ${STAGING_URL} (version ${APP_VERSION})"
                         '''
                     } else {
-                        // Windows branch: untested. Jenkins runs on the host, so localhost is used
                         bat """
                             docker rm -f ebc-staging
                             exit /b 0
@@ -285,21 +355,31 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         // Feature 10: Deploy to production (manual approval, then the SAME image as staging, never rebuilt)
         stage('Deploy to production') {
+            agent { label 'docker' }
             when {
+                beforeAgent true
                 allOf {
                     expression { params.DEPLOY_ENV == 'production' }
                     expression { currentBuild.currentResult == 'SUCCESS' }
                 }
             }
+            input {
+                message "Deploy ${IMAGE_TAG} to production?"
+                ok 'Deploy'
+            }
             steps {
-                input message: "Deploy ${IMAGE_TAG} to production?", ok: 'Deploy'
                 script {
                     if (isUnix()) {
-                        // Jenkins runs in a container: the host is reached through host.docker.internal
+                        // Agent runs in a container: the host is reached through host.docker.internal
                         sh '''
                             set -e
                             PROD_URL="http://host.docker.internal:8082"
@@ -328,7 +408,6 @@ pipeline {
                             echo "Production OK: ${PROD_URL} (version ${APP_VERSION})"
                         '''
                     } else {
-                        // Windows branch: untested. Jenkins runs on the host, so localhost is used
                         bat """
                             docker rm -f ebc-prod
                             exit /b 0
@@ -360,10 +439,15 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
     }
 
-    // Feature 11: email notifications (Mailpit) / Feature 12: workspace cleanup
+    // Feature 11: email notifications (Mailpit) — cleanWs() runs in each stage's post block because top-level agent is none
     post {
         success {
             script {
@@ -393,9 +477,6 @@ pipeline {
                 body: "Build broken: ${env.BUILD_URL}console",
                 attachLog: true
             )
-        }
-        always {
-            cleanWs()
         }
     }
 }
